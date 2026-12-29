@@ -25,7 +25,31 @@ API = "https://detective-os.pages.dev/api/jobs"
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def api_get(job_id=None, retries=5):
+def kv_get_rest(job_id):
+    """Read one job doc straight from KV via the Cloudflare REST API.
+
+    Same data the Pages Function serves, but the Function response is
+    truncated by the sandbox egress for large docs (IncompleteRead at
+    ~16-18KB of a ~22KB doc — seen 2026-11-27 on job fcf00e10). The
+    REST read returns the full doc; used only as a fallback.
+    """
+    import urllib.error
+    sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
+    from dynamic_credentials import dynamic_credential_entry
+    tok = str(dynamic_credential_entry(
+        "custom.cloudflare", "access_token").get("surrogate", "")).strip()
+    if not tok.startswith("hsurr:"):
+        raise RuntimeError("cloudflare surrogate unavailable")
+    url = (f"https://api.cloudflare.com/client/v4/accounts/"
+           f"3c76b79d615b6bc886fe564307682767/storage/kv/namespaces/"
+           f"ae900386f76f465896f5e307baf12917/values/job:{job_id}")
+    req = urllib.request.Request(
+        url, headers={"Authorization": "Bearer " + tok})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def api_get(job_id=None, retries=3):
     """GET a job (or the list) with retries.
 
     KV reads are eventually consistent across colos: a just-created
@@ -34,29 +58,54 @@ def api_get(job_id=None, retries=5):
     A random cache-buster is appended: the sandbox egress caches
     repeated GETs of the same URL, which once masqueraded as KV
     staleness (see AGENTS.md 2026-11-11).
+
+    Transport is curl, not urllib: measured 2026-12-29, urllib
+    through the sandbox egress truncated this response
+    (IncompleteRead/RemoteDisconnected) in 4 of 6 tries while curl
+    succeeded 9 of 9. Every retry is another KV list operation, and
+    the retry storm pushed the namespace past the free-tier
+    1000 list/day cap (1061-1125/day, 2026-12-25..28).
     """
     import random
+    import subprocess
     import time
-    cb = f"cb={random.randint(100000, 999999)}"
-    url = API + (f"?id={job_id}&{cb}" if job_id else f"?{cb}")
-    req = urllib.request.Request(
-        url, headers={"User-Agent": "detective-os-runner/1.0"})
     last = {"error": "no response"}
     for attempt in range(retries):
+        cb = f"cb={random.randint(100000, 999999)}"
+        url = API + (f"?id={job_id}&{cb}" if job_id else f"?{cb}")
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            try:
-                last = json.loads(exc.read().decode("utf-8"))
-            except Exception:
-                last = {"error": f"HTTP {exc.code}"}
-            if exc.code != 404:
-                break
+            proc = subprocess.run(
+                ["curl", "-sS", "-m", "30",
+                 "-A", "detective-os-runner/1.0",
+                 "-w", "\n%{http_code}", url],
+                capture_output=True, text=True, timeout=40)
+            body, _, code = proc.stdout.rpartition("\n")
+            if proc.returncode != 0 or not code.isdigit():
+                last = {"error": f"curl failed: "
+                        f"{proc.stderr.strip()[:200] or proc.returncode}"}
+            elif code == "200":
+                return json.loads(body)
+            else:
+                try:
+                    last = json.loads(body)
+                except Exception:
+                    last = {"error": f"HTTP {code}"}
+                if code != "404":
+                    break
         except Exception as exc:  # noqa: BLE001 - network flakes
             last = {"error": str(exc)}
         if attempt < retries - 1:
-            time.sleep(5)
+            time.sleep(2)
+    # Fallback for a single job: a truncated Function read
+    # (IncompleteRead) would otherwise make cmd_update proceed with a
+    # near-empty doc and wipe the job on PUT. Read the same doc from
+    # KV via REST instead. (List reads have no REST equivalent here,
+    # so poll keeps the Function result.)
+    if job_id and "IncompleteRead" in str(last.get("error", "")):
+        try:
+            return kv_get_rest(job_id)
+        except Exception as exc:  # noqa: BLE001 - keep original error
+            last = {"error": f"REST fallback failed: {exc}"}
     return last
 
 
@@ -99,9 +148,16 @@ def kv_put(key, value: dict):
 
 def cmd_poll(_args):
     data = api_get()
-    queued = [j for j in data.get("jobs", []) if j["status"] == "queued"]
+    # A failed list read (quota 503, truncation, network) must NOT
+    # masquerade as an empty queue: exit nonzero so the waking agent
+    # reports the failure instead of ending silently (2026-12-29).
+    if "jobs" not in data:
+        print(json.dumps({"error": data.get("error", "poll failed")},
+                         ensure_ascii=False))
+        return 1
+    queued = [j for j in data["jobs"] if j["status"] == "queued"]
     print(json.dumps({"queued": queued}, ensure_ascii=False, indent=2))
-    return 0 if queued else 0
+    return 0
 
 
 def cmd_get(args):
