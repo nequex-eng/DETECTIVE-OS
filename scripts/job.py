@@ -165,14 +165,26 @@ def cmd_get(args):
     return 0
 
 
+def _validate_job_document(job, job_id):
+    """Reject API error payloads and partial docs before read-modify-write."""
+    if not isinstance(job, dict):
+        return "API did not return a job document"
+    if job.get("error") == "没有这个任务":
+        return "no such job"
+    if (job.get("job_id") != job_id
+            or not isinstance(job.get("direction"), str)
+            or not job.get("direction").strip()
+            or not isinstance(job.get("status"), str)
+            or not job.get("status").strip()):
+        return "API response is not a complete matching job document"
+    return None
+
+
 def cmd_update(args):
     job = api_get(args.job_id)
-    # NOTE: the job doc itself carries an "error" key (null when fine,
-    # a failure message when failed), so "missing" is ONLY the exact
-    # not-found marker api_get returns on 404 — a failed job's error
-    # string must NOT be mistaken for "no such job".
-    if job.get("error") == "没有这个任务":
-        print(f"no such job: {args.job_id}")
+    problem = _validate_job_document(job, args.job_id)
+    if problem:
+        print(f"refusing update for {args.job_id}: {problem}; KV document was not changed")
         return 1
     # Read-your-writes: KV reads lag writes across colos. A blind
     # read-modify-write can resurrect a stale status (e.g. write
@@ -185,8 +197,9 @@ def cmd_update(args):
         while job.get("status") != args.expect_status and time.time() < deadline:
             time.sleep(5)
             job = api_get(args.job_id)
-            if job.get("error") == "没有这个任务":
-                print(f"no such job: {args.job_id}")
+            problem = _validate_job_document(job, args.job_id)
+            if problem:
+                print(f"refusing update for {args.job_id}: {problem}; KV document was not changed")
                 return 1
         if job.get("status") != args.expect_status:
             print(f"stale read: status is {job.get('status')}, "
